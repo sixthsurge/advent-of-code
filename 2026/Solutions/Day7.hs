@@ -4,8 +4,9 @@ import Distribution.Utils.String (trim)
 import Data.Function (on)
 import Debug.Trace (trace)
 import Data.Maybe
-import Data.List (insert, nub, sort)
+import Data.List (insert, nub, sort, uncons, sortBy)
 import qualified Data.Set as Set
+import Control.Monad
 
 data Clue 
     = At Int Int 
@@ -54,6 +55,124 @@ converge p (x:ys@(y:_))
     | p x y     = y
     | otherwise = converge p ys
 
+
+data Var = XOf String | YOf String
+    deriving (Eq, Show, Ord)
+type Const = Int
+type Equation = (Const, [(Var, Const)])
+type Assignment = (Var, Double)
+
+-- equation-based solver
+solve2 targets clues = head 
+        $ filter (\(_, ass) -> all (\t -> isJust $ lookup t ass) targets) 
+            $ iterate update (equations, [])
+    where
+        -- equation (Constant, [(Variable, Coefficient)]) means Constant = Variable_0 * Coefficient_0 + ...
+        equations :: [Equation]
+        equations = nub $ concatMap (map divideByGcd . toEquations) clues 
+            where 
+                toEquations :: (String, Clue) -> [Equation]
+                toEquations (a, At i j) = 
+                    [
+                        (fromIntegral i, [(XOf a, 1)]), 
+                        (fromIntegral j, [(YOf a, 1)])
+                    ]
+                toEquations (a, From i j b) = 
+                    [
+                        -- a = b + i => i = a - b
+                        (fromIntegral i, [(XOf a, 1), (XOf b, -1)]), 
+                        (fromIntegral j, [(YOf a, 1), (YOf b, -1)])
+                    ]
+                toEquations (a, Between b c) = 
+                    [
+                        -- a = (b + c)/2 => 0 = 2a - b - c
+                        (0, [(XOf a, 2), (XOf b, -1), (XOf c, -1)]),
+                        (0, [(YOf a, 2), (YOf b, -1), (YOf c, -1)])
+                    ]
+
+        update :: ([Equation], [Assignment]) -> ([Equation], [Assignment])
+        update (eqs, assignments) = 
+            let 
+                (newEqs, newAssignments) = solveStep eqs
+                -- fill in the assigned unknowns, and filter out equations with no unknowns left
+                filteredEqs = filter ((/= 0) . length . snd) $ map (\eq -> foldr fillIn eq newAssignments) $ nub $ (eqs ++ newEqs)
+            in 
+                trace ((show $ length assignments) ++ ", " ++ (show $ length filteredEqs)) (filteredEqs, nub $ assignments ++ newAssignments)
+
+        -- list of equations to list of new assignments based on equations with 1
+        -- unknowns
+        solveStep :: [Equation] -> ([Equation], [Assignment])
+        solveStep eqs = 
+            let 
+                -- try adding equations to turn them into ones with one unknown
+                -- solve the equations with one unknown
+                singleUnknownEqs = filter ((== 1) . length . snd) eqs
+                -- generate new equations by subtracting equations such that they
+                -- reduce the number of elems
+                newEqs = 
+                    if (length singleUnknownEqs) == 0 then 
+                        let
+                            eqPairs = [(eq1, eq2) | eq1 <- eqs, eq2 <- eqs, eq1 /= eq2]
+                            tryGenerateNewEq (eq1, eq2) =
+                                let 
+                                    newEq = subtractTimes eq1 eq2 1
+                                    n = length $ vars newEq
+                                in 
+                                    if n > 0 && n <= (max (length $ vars eq1) (length $ vars eq2)) then
+                                        Just $ divideByGcd newEq
+                                    else
+                                        Nothing
+                        in
+                            mapMaybe tryGenerateNewEq (eqPairs)
+                    else 
+                        []
+            in 
+                (newEqs, map (\(const, [(unknown, coeff)]) -> (unknown, (fromIntegral const) / (fromIntegral coeff))) singleUnknownEqs)
+
+        divideByGcd :: Equation -> Equation
+        divideByGcd (const, coeffs) = 
+            let 
+                d = foldr gcd const (map snd coeffs) 
+            in
+                (const `div` d, map (\(x, y) -> (x, y `div` d)) coeffs)
+
+        fillIn :: Assignment -> Equation -> Equation
+        fillIn (x, v) (const, coeffs) = case lookup x coeffs of
+            Nothing -> (const, coeffs)
+            Just xCoeff -> (const - (round $ v * fromIntegral xCoeff), filter ((/= x) . fst) coeffs) 
+
+        subtractTimes :: Equation -> Equation -> Const -> Equation
+        subtractTimes (const1, coeffs1) (const2, coeffs2) k = 
+            (
+                const1 - k * const2,
+                removeZeros $ map subtractedCoeff varsInPlay
+            )
+            where
+                varsInPlay = nub (map fst coeffs1 ++ map fst coeffs2)
+                removeZeros :: [(Var, Const)] -> [(Var, Const)]
+                removeZeros = filter ((/= 0) . snd)
+                lookupCoeff x coeffs = maybe 0 id $ lookup x coeffs
+                subtractedCoeff x = (x, (lookupCoeff x coeffs1) - k * (lookupCoeff x coeffs2))
+
+        vars :: Equation -> [Var]
+        vars (_, coeffs) = map fst coeffs
+
+    
+-- allCombinations n as p
+-- all combinations of size n of elements of as where p is true between element n
+-- and elements n+i of the combination
+allCombinations :: Int -> [a] -> (a -> a -> Bool) -> ([a] -> [a] -> Ordering) -> [[a]]
+allCombinations _ [] _ _ = []
+allCombinations 0 eqs _ _ = [[]]
+allCombinations depth eqs p cmp =  
+    filter (\x -> maybe True id (satisfiesP x)) [eqA : eqsB | eqA <- eqs, eqsB <- allCombinations (depth - 1) eqs p cmp]
+        where
+            satisfiesP x = do
+                (f, t) <- uncons x
+                (s, t') <- uncons t
+                return (p f s)
+
+-- original deduction-based solver
 solveFor clues = converge (==) $ iterate update []
     where 
         augmentedClues = 
@@ -183,3 +302,4 @@ solveFor clues = converge (==) $ iterate update []
                         (b1, From (i `div` 2) (j `div` 2) a)
                     ]
                 upgradeFrom _ _ = []
+
